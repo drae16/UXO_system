@@ -1,17 +1,20 @@
 # Goal
 float32 min_confidence
-string  mode              # "move" | "cal" | "img" | "start" | "stop"
+string  mode              # "move" | "move_zoom" | "cal" | "img" | "start" | "stop"
+                          # move: full field of view; move_zoom: 2048x1536 center crop of the 16 MP frame
 ---
 # Result
-bool    found             # move/cal: target detected | img: captured & published
-float32 x_base            # move: metric x (arm base) | cal: pixel u
-float32 y_base            # move: metric y (arm base) | cal: pixel v
-float32 confidence        # move/cal: best box conf   | img: 0
-float32 coverage          # cal: bbox frac of frame   | move/img: 0
-float32 near_x1           # move: nearest corner x     | cal/img: 0
+bool    found             # move/move_zoom/cal: target detected | img/start/stop: done
+float32 x_base            # move/move_zoom: metric x (base_footprint) | cal: pixel u
+float32 y_base            # move/move_zoom: metric y (base_footprint) | cal: pixel v
+float32 confidence        # move/move_zoom/cal: best box conf   | img: 0
+float32 coverage          # cal: bbox frac of frame   | move/move_zoom/img: 0
+float32 near_x1           # move/move_zoom: nearest corner x     | cal/img: 0
 float32 near_y1
-float32 near_x2           # move: 2nd nearest corner x | cal/img: 0
+float32 near_x2           # move/move_zoom: 2nd nearest corner x | cal/img: 0
 float32 near_y2
+float32 box_px            # move/move_zoom: longer bbox side, px | cal/img: 0
+float32 focal_px          # move/move_zoom: focal length of that image, px | cal/img: 0
 ---
 # Feedback
 float32 progress
