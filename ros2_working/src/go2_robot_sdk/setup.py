@@ -44,7 +44,9 @@ setup(
             'armt_test = go2_robot_sdk.arm_test:main',
             'odom_calibration = go2_robot_sdk.odom_cal:main',
             'antenna_orientation = go2_robot_sdk.antenna_orientation:main',
-            'grid_scan = go2_robot_sdk.grid_scan:main'
+            'grid_scan = go2_robot_sdk.grid_scan:main',
+            "detection_collector = go2_robot_sdk.detection_collector:main",
+            "straight_test = go2_robot_sdk.straight_test:main"
 
         ],
     },

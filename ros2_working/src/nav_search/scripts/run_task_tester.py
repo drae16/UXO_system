@@ -51,7 +51,7 @@ class RunTaskTester(Node):
 
     # ---------- action helper ----------
     def _run_action(self, client: ActionClient, goal, name: str):
-        if not client.wait_for_server(timeout_sec=5.0):
+        if not client.wait_for_server(timeout_sec=10.0):
             self.get_logger().error(f'{name} action server not available')
             return None
 
@@ -74,7 +74,7 @@ class RunTaskTester(Node):
         if not result_future.done():
             self.get_logger().error(f'{name} timed out after {timeout:.0f}s, canceling')
             cancel_future = goal_handle.cancel_goal_async()
-            rclpy.spin_until_future_complete(self, cancel_future, timeout_sec=3.0)
+            rclpy.spin_until_future_complete(self, cancel_future, timeout_sec=5.0)
             return None
 
         wrapped = result_future.result()

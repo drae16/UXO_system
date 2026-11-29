@@ -50,7 +50,7 @@ class YoloDetectNode(Node):
     def __init__(self):
         super().__init__("yolo_node")
 
-        
+
         #Chenge on dog
         model_path = os.path.join(
         get_package_share_directory("nav_search"),
@@ -64,24 +64,30 @@ class YoloDetectNode(Node):
         #self.save_path = f"/home/drl/Data/3D_const_images/{self.date_time}"
         self.img_num = 0
         #REMOVE ON DOG
-        
-    
+
+
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
-                # ---- capture at full sensor resolution, held for the whole run ----
-        # SfM gets these full-res frames; detection resizes down to IMAGE_SIZE.
-        # Set these to your sensor's true max supported MJPG mode, and keep the
-        # aspect ratio ~4:3 to match the calibration (IMAGE_SIZE). Verify against
-        # the actual resolution printed below — the driver silently substitutes
+        # Capture at full sensor resolution, held for the whole run.
+        # Keep the aspect ratio ~4:3 to match the calibration (IMAGE_SIZE). Verify against
+        # the actual resolution printed in set_cameras — the driver silently substitutes
         # a mode it supports if the request isn't available.
-
 
         self.eo_cam = None
         self.ir_cam = None
 
-        self.SHARP_TIMEOUT = 10
-        self.BLUR_THRESHOLD = 900
+        self.EO_DEVICE = "/dev/arm_cam"
+
+        self.BURST_SIZE = 5
+        self.DETECT_ATTEMPTS = 2
+        self.SHARP_SCALE = 0.5
+        self.FOCUS = 550.0
+        self.FOCUS_SETTLE = 0.5
+        self.EXPOSURE = None      # None = auto; else exposure_time_absolute in 100 us units (50 = 5 ms)
+
+        self.DET_SCALE = 0.5
+        self.DET_JPEG_QUALITY = 80
 
         self.CAPTURE_WIDTH = 2048
         self.CAPTURE_HEIGHT = 1536
@@ -92,13 +98,15 @@ class YoloDetectNode(Node):
         self.IMAGE_SIZE_2 = (640,512)
 
         self.initialize = False
-        
+
 
         self.img_pub = self.create_publisher(CompressedImage, "sfm_img", 10)
 
         self.location_pub = self.create_publisher(Vector3Stamped,"target_location", 10)
 
         self.ir_pub = self.create_publisher(CompressedImage, "ir_img", 10)
+
+        self.det_pub = self.create_publisher(CompressedImage, "/detection_img", 10)
 
         self.server = ActionServer(
             self,
@@ -117,13 +125,17 @@ class YoloDetectNode(Node):
         self.ROLL = 0
         self.objheight = 0
 
-        #remove from dog      
+        #remove from dog
         #os.mkdir(self.save_path)
 
-    
+
 
     def set_cameras(self):
-        self.eo_cam = cv.VideoCapture("/dev/arm_cam", cv.CAP_V4L2)
+        # frame-timing controls are rejected while streaming; set them before opening
+        self.set_exposure()
+        self._v4l2_set("focus_automatic_continuous=0", f"focus_absolute={int(self.FOCUS)}")
+
+        self.eo_cam = cv.VideoCapture(self.EO_DEVICE, cv.CAP_V4L2)
         self.ir_cam = cv.VideoCapture("/dev/boson", cv.CAP_V4L2)
 
         self.eo_cam.set(cv.CAP_PROP_FOURCC, cv.VideoWriter_fourcc(*"MJPG"))
@@ -138,8 +150,7 @@ class YoloDetectNode(Node):
 
         if not self.eo_cam.isOpened():
             self.get_logger().error('Failed to set cameras')
-
-
+            return
 
         actual_w = self.eo_cam.get(cv.CAP_PROP_FRAME_WIDTH)
         actual_h = self.eo_cam.get(cv.CAP_PROP_FRAME_HEIGHT)
@@ -147,86 +158,88 @@ class YoloDetectNode(Node):
         actual_h_ir = self.ir_cam.get(cv.CAP_PROP_FRAME_HEIGHT)
         self.get_logger().info(f"Capture resolution: {actual_w} x {actual_h}")
         self.get_logger().info(f"Capture resolution: {actual_w_ir} x {actual_h_ir}")
+
+        self.set_focus_man()
+        self.get_logger().info(f"EO fps: {self.eo_cam.get(cv.CAP_PROP_FPS)}")
         self.initialize = True
+
+    def _v4l2_set(self, *ctrls):
+        for c in ctrls:
+            r = subprocess.run(["v4l2-ctl", "-d", self.EO_DEVICE, "-c", c],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                self.get_logger().warn(f"v4l2-ctl {c} failed: {r.stderr.strip()}")
 
     def set_focus_man(self):
 
         # manual focus via OpenCV, with startup nudge so the lens actually moves
-        self.eo_cam.read()                                 # prime the stream
+        try:
+            self.eo_cam.read()                             # prime the stream
+        except cv.error:
+            pass
         self.eo_cam.set(cv.CAP_PROP_AUTOFOCUS, 0)
         time.sleep(0.2)
-        self.eo_cam.set(cv.CAP_PROP_FOCUS, 530.0)          # nudge off target
+        self.eo_cam.set(cv.CAP_PROP_FOCUS, self.FOCUS - 20.0)   # nudge off target
         time.sleep(0.3)
-        self.eo_cam.set(cv.CAP_PROP_FOCUS, 550.0)          # land on target
+        self.eo_cam.set(cv.CAP_PROP_FOCUS, self.FOCUS)          # land on target
+        time.sleep(self.FOCUS_SETTLE)                           # let the lens finish travelling
 
-    def set_focus_auto(self):
-        self.eo_cam.read()                                 # prime the stream
-        self.eo_cam.set(cv.CAP_PROP_AUTOFOCUS, 1)
+    def set_exposure(self):
+        # stop the camera from dropping frame rate to lengthen exposure in low light
+        self._v4l2_set("exposure_dynamic_framerate=0")
+        if self.EXPOSURE is not None:
+            self._v4l2_set("auto_exposure=1", f"exposure_time_absolute={self.EXPOSURE}")
 
     def camera_reset(self):
         self.eo_cam.release()
         self.ir_cam.release()
         self.set_cameras()
 
-
-    def read_camera(self):
+    def read_fresh_frame(self):
+        # Drain frames queued in the V4L2 buffers (captured while the arm was moving).
+        # Queued frames return immediately; a grab that blocks means the queue is empty.
+        fps = self.eo_cam.get(cv.CAP_PROP_FPS)
+        period = 1.0 / fps if fps > 0 else 0.1
         try:
-            ret, frame = self.eo_cam.read()
-            ret, frame = self.eo_cam.read()
-        except:
-            ret = False
-            self.get_logger().warning("failed to read camera")
+            for _ in range(10):
+                t0 = time.time()
+                if not self.eo_cam.grab():
+                    return False, None
+                if time.time() - t0 > 0.5 * period:
+                    break
+            return self.eo_cam.read()
+        except cv.error as e:
+            self.get_logger().warning(f"camera read failed: {e}")
+            return False, None
 
-        if not ret:
+    def sharpness(self, frame):
+        # Laplacian variance; only meaningful relative to other frames of the same scene
+        gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+        gray = cv.resize(gray, None, fx=self.SHARP_SCALE, fy=self.SHARP_SCALE,
+                         interpolation=cv.INTER_AREA)
+        return cv.Laplacian(gray, cv.CV_64F).var()
+
+    def capture_ranked(self):
+        # One fresh frame plus BURST_SIZE-1 consecutive frames, returned sharpest first.
+        ret, frame = self.read_fresh_frame()
+        if not ret or frame is None:
             self.camera_reset()
-            ret, frame = self.eo_cam.read()
-            ret, frame = self.eo_cam.read()
+            ret, frame = self.read_fresh_frame()
+        if not ret or frame is None:
+            return []
 
-        return ret, frame
-
-    def is_blurry(self, image, threshold=1000.0):
-        """
-        Detect if an image is blurry using the Laplacian variance method.
-
-        Args:
-            image (numpy.ndarray): The input image.
-            threshold (float): Variance threshold below which the image is considered blurry.
-
-        Returns:
-            bool: True if the image is blurry, False otherwise.
-            float: The variance of the Laplacian.
-        """
-        gray = cv.cvtColor(image, cv.COLOR_BGR2GRAY)
-        laplacian = cv.Laplacian(gray, cv.CV_64F)
-        variance = laplacian.var()
-        return laplacian, variance < threshold, variance
-
-    def get_sharp_image(self):
-        # read frames on demand and return the first that passes the blur test.
-        # on timeout, return the sharpest frame seen so far (None if none arrived).
-        deadline = time.time() + self.SHARP_TIMEOUT
-        best_img = None
-        best_var = -1.0
-        while time.time() < deadline:
-
+        frames = [frame]
+        for _ in range(self.BURST_SIZE - 1):
             try:
                 ret, frame = self.eo_cam.read()
-                ret, frame = self.eo_cam.read()
-            except:
+            except cv.error:
                 ret = False
-                self.get_logger().warning("failed to read camera")
+            if ret and frame is not None:
+                frames.append(frame)
 
-            if not ret:
-                self.camera_reset()
-                time.sleep(0.005)
-                continue
-            _, blur, var = self.is_blurry(frame, self.BLUR_THRESHOLD)
-            if not blur:
-                return frame
-            if var > best_var:
-                best_var = var
-                best_img = frame
-        return best_img
+        ranked = sorted(((self.sharpness(f), f) for f in frames), key=lambda x: x[0], reverse=True)
+        self.get_logger().info("burst sharpness: " + ", ".join(f"{s:.0f}" for s, _ in ranked))
+        return [f for _, f in ranked]
 
 
     # Inputs:
@@ -242,11 +255,14 @@ class YoloDetectNode(Node):
     #   Then, x and y from the output tell you how far east and north the object is from the camera, respectively
 
     def get_ir_image(self):
-        ret, frame = self.ir_cam.read()
+        try:
+            ret, frame = self.ir_cam.read()
+        except cv.error:
+            return None
 
         if ret:
             return frame
-        
+
     def spatial_transformation(self, points, knownParamType, knownParamValue):
         # points: either a single [u, v] or a list of [u, v] points
         cam = ct.Camera(ct.RectilinearProjection(focallength_px=self.FOCAL_LENGTH,
@@ -269,6 +285,42 @@ class YoloDetectNode(Node):
             objectPos = np.full(pts.shape[:-1] + (3,), -999.0)
 
         return objectPos
+
+    def _best_box(self, boxes, min_conf):
+        best, best_conf = None, 0.0
+        if boxes is None:
+            return best, best_conf
+        for b in boxes:
+            conf = float(b.conf[0])
+            if conf > min_conf and conf > best_conf:
+                best, best_conf = b, conf
+        return best, best_conf
+
+    def _detect(self, frames, min_conf):
+        # Try the sharpest frames in order until one yields a detection.
+        for img in frames[:self.DETECT_ATTEMPTS]:
+            results = self.model.predict(img, conf=min_conf, imgsz=(1536, 2048), iou=0.20, show=True)[0]
+            self._publish_detection(results)
+            best, best_conf = self._best_box(results.boxes, min_conf)
+            if best is not None:
+                return best, best_conf
+        return None, 0.0
+
+    def _publish_detection(self, results):
+        annotated = results.plot()
+        if self.DET_SCALE != 1.0:
+            annotated = cv.resize(annotated, None, fx=self.DET_SCALE, fy=self.DET_SCALE,
+                                  interpolation=cv.INTER_AREA)
+        ok, buf = cv.imencode(".jpg", annotated, [cv.IMWRITE_JPEG_QUALITY, self.DET_JPEG_QUALITY])
+        if not ok:
+            self.get_logger().warn("detection_img: JPEG encode failed")
+            return
+        msg = CompressedImage()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = "vx300s/camera_link"
+        msg.format = "jpeg"
+        msg.data = buf.tobytes()
+        self.det_pub.publish(msg)
 
     # ---- Dispatch on goal.mode: "move" | "cal" | "img" ----
     def execute_cb(self, goal_handle):
@@ -309,8 +361,6 @@ class YoloDetectNode(Node):
 
     # ---- move: metric detection + nearest corners (arm base frame) ----
     def _do_move(self, goal_handle):
-        self.set_focus_man()
-
         min_conf = goal_handle.request.min_confidence
         feedback = DetectTarget.Feedback()
         feedback.progress = 0.0
@@ -318,8 +368,8 @@ class YoloDetectNode(Node):
 
         result = self._blank_result()
 
-        ret,img = self.read_camera()
-        if not ret or img is None:
+        frames = self.capture_ranked()
+        if not frames:
             self.get_logger().info(f"failure")
             goal_handle.abort()
             return result
@@ -335,7 +385,7 @@ class YoloDetectNode(Node):
 
             roll, tilt, heading = euler_from_quaternion(qx, qy, qz, qw)
             self.ROLL = -roll * 180/math.pi
-            self.TILT = 90 - (tilt *180/math.pi) 
+            self.TILT = 90 - (tilt *180/math.pi)
             self.HEADING= heading *-180/math.pi
             self.ELEVATION = position.z
             self.POS_X = -position.y
@@ -343,26 +393,12 @@ class YoloDetectNode(Node):
 
         except Exception as e:
             self.get_logger().warn(f"TF lookup failed: {e}")
-            result.confidence = best_conf
             goal_handle.succeed()
             return result
 
 
         #dog
-        results = self.model.predict(img, conf=min_conf, imgsz = (1536,2048),iou=0.20,show=True)[0]        
-        boxes = results.boxes
-
-        if boxes is None or len(boxes) == 0:
-            goal_handle.succeed()
-            return result
-
-        best = None
-        best_conf = 0.0
-        for b in boxes:
-            conf = float(b.conf[0])
-            if conf > min_conf and conf > best_conf:
-                best = b
-                best_conf = conf
+        best, best_conf = self._detect(frames, min_conf)
 
         if best is None:
             goal_handle.succeed()
@@ -398,8 +434,6 @@ class YoloDetectNode(Node):
         self.location_pub.publish(msg)
 
 
-
-
         dist = math.sqrt(result.x_base**2 + result.y_base**2)
         self.get_logger().info(f"Coordinates found distance= {dist}")
         result.confidence = best_conf
@@ -432,8 +466,8 @@ class YoloDetectNode(Node):
 
         result = self._blank_result()
 
-        ret, img = self.read_camera()
-        if not ret or img is None:
+        frames = self.capture_ranked()
+        if not frames:
             self.get_logger().info(f"failure")
             goal_handle.abort()
             return result
@@ -441,20 +475,7 @@ class YoloDetectNode(Node):
         self.get_logger().info(f"image received")
 
         ##Change in dog
-        results = self.model.predict(img, conf=min_conf,imgsz = (1536,2048),iou=0.20,show=True)[0]        
-        boxes = results.boxes
-
-        if boxes is None or len(boxes) == 0:
-            goal_handle.succeed()
-            return result
-
-        best = None
-        best_conf = 0.0
-        for b in boxes:
-            conf = float(b.conf[0])
-            if conf > min_conf and conf > best_conf:
-                best = b
-                best_conf = conf
+        best, best_conf = self._detect(frames, min_conf)
 
         if best is None:
             goal_handle.succeed()
@@ -481,25 +502,17 @@ class YoloDetectNode(Node):
         goal_handle.succeed()
         return result
 
-    # ---- img: grab a sharp frame, PNG-compress, publish on sfm_img ----
-        # ---- img: grab a sharp frame, PNG-compress, publish on sfm_img ----
+    # ---- img: grab the sharpest frame of a burst, PNG-compress, publish on sfm_img ----
     def _do_img(self, goal_handle):
         feedback = DetectTarget.Feedback()
         feedback.progress = 0.0
         goal_handle.publish_feedback(feedback)
 
-        self.set_focus_auto()
-
-       
-
         result = self._blank_result()
 
-
-
-        img = self.get_sharp_image()
-        ir_img = self. get_ir_image()
-
-
+        frames = self.capture_ranked()
+        img = frames[0] if frames else None
+        ir_img = self.get_ir_image()
 
         if img is None:
             self.get_logger().info("No Image collected")
@@ -510,7 +523,7 @@ class YoloDetectNode(Node):
 
         #Change in dog
         #cv.imwrite(f"{self.save_path}/img{seq}.png", img)
-    
+
 
         ok, buf = cv.imencode(".png", img)
 
@@ -541,7 +554,6 @@ class YoloDetectNode(Node):
         self.img_pub.publish(msg)
 
 
-
         self.img_num += 1
         result.found = True
         self.get_logger().info(f"img: published seq={seq}, {len(msg.data)} bytes on sfm_img")
@@ -550,7 +562,8 @@ class YoloDetectNode(Node):
         goal_handle.publish_feedback(feedback)
         goal_handle.succeed()
         return result
-        # ---- start: reset the per-target counter, signal a new collection ----
+
+    # ---- start: reset the per-target counter, signal a new collection ----
     def _do_start(self, goal_handle):
         self.img_num = 0
         self._publish_control(SFM_START)
@@ -581,7 +594,7 @@ class YoloDetectNode(Node):
         self.running = False
         if self.eo_cam != None:
             self.eo_cam.release()
-        if self.ir_cam != None:    
+        if self.ir_cam != None:
             self.ir_cam.release()
         super().destroy_node()
 

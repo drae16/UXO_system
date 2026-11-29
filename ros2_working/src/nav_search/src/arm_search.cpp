@@ -386,7 +386,7 @@ private:
     if (!tf_buffer_) return false;
 
     geometry_msgs::msg::PoseStamped p_arm;
-    p_arm.header.frame_id = arm_base_frame_;
+    p_arm.header.frame_id = detect_frame_;
     p_arm.header.stamp    = this->now();
     p_arm.pose.position.x = xb;
     p_arm.pose.position.y = yb;
@@ -398,7 +398,7 @@ private:
       y_odom = p_odom.pose.position.y;
       return true;
     } catch (const tf2::TransformException & ex) {
-      RCLCPP_WARN(get_logger(), "Transform %s->odom failed: %s", arm_base_frame_.c_str(), ex.what());
+      RCLCPP_WARN(get_logger(), "Transform %s->odom failed: %s", detect_frame_.c_str(), ex.what());
       return false;
     }
   }
@@ -408,7 +408,7 @@ private:
     if (!tf_buffer_) return false;
 
     geometry_msgs::msg::PoseStamped p_arm;
-    p_arm.header.frame_id = arm_base_frame_;
+    p_arm.header.frame_id = detect_frame_;
     p_arm.header.stamp    = this->now();
     p_arm.pose.position.x = xb;
     p_arm.pose.position.y = yb;
@@ -420,7 +420,7 @@ private:
       y_bl = p_bl.pose.position.y;
       return true;
     } catch (const tf2::TransformException & ex) {
-      RCLCPP_WARN(get_logger(), "Transform %s->base_link failed: %s", arm_base_frame_.c_str(), ex.what());
+      RCLCPP_WARN(get_logger(), "Transform %s->base_link failed: %s", detect_frame_.c_str(), ex.what());
       return false;
     }
   }
@@ -908,7 +908,7 @@ private:
 
     const double yaw_goal   = normalize_angle(yaw_start + delta_rad);
     const double stop_lead   = rotation_stop_lead_s_ * ang_speed;   // rad
-    const double timeout_s   = (std::fabs(delta_rad) / ang_speed) * 3.0 + 2.0;
+    const double timeout_s   = (std::fabs(delta_rad) / ang_speed) * 3.0 + 8.0;
 
     RCLCPP_INFO(get_logger(),
       "[Rotate] closed-loop %.1f deg (start=%.1f goal=%.1f) lead=%.3f rad",
@@ -1062,7 +1062,7 @@ private:
     }
 
     const double sign      = (dist >= 0.0) ? 1.0 : -1.0;
-    const double timeout_s = (travel / drive_min_speed_) * 2.0 + 2.0;
+    const double timeout_s = (travel / drive_min_speed_) * 2.0 + 8.0;
 
     RCLCPP_INFO(get_logger(), "[Drive] closed-loop %s %.3f m",
                 sign > 0.0 ? "forward" : "reverse", travel);
@@ -1498,6 +1498,7 @@ private:
   // === Members ==============================================================
   std::string planning_group_, base_joint_name_, wrist_joint_name_;
   std::string arm_base_frame_, ee_link_, cam_link_;
+  const std::string detect_frame_ = "base_footprint";
 
   std::mutex joint_state_mutex_;
   std::map<std::string, double> latest_joint_positions_;

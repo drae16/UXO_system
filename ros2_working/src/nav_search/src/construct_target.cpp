@@ -1188,8 +1188,8 @@ private:
 
     setup_planning_scene();
 
-    if (!initial_calibration(min_conf, 0.20)) {
-      if(!initial_calibration(min_conf,0.25)) {
+    if (!initial_calibration(min_conf, 0.17)) {
+      if(!initial_calibration(min_conf,0.20)) {
         RCLCPP_WARN(get_logger(), "[Calibrate] Failed to complete calibration");
         clear_body();
         clear_planning_scene();
@@ -1299,7 +1299,7 @@ private:
   const double image_cy_           = 768.0;   // 960 tall  -> center
   const double focal_px_           = 1626.56;  // camera focal length in pixels (1280x960)
   const double center_gain_        = 0.6;     // under-correct so it converges
-  const double center_deadband_px_ = 80.0;    // centered when |du|,|dv| below this
+  const double center_deadband_px_ = 180.0;    // centered when |du|,|dv| below this
   const int    center_max_iters_   = 6;       // cap; abort if not centered
   const double center_min_probe_px_ = 15.0;   // need this much pixel change to trust scale
 
