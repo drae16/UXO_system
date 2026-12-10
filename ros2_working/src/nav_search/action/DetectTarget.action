@@ -5,8 +5,8 @@ string  mode              # "move" | "move_zoom" | "cal" | "img" | "start" | "st
 ---
 # Result
 bool    found             # move/move_zoom/cal: target detected | img/start/stop: done
-float32 x_base            # move/move_zoom: metric x (base_footprint) | cal: pixel u
-float32 y_base            # move/move_zoom: metric y (base_footprint) | cal: pixel v
+float32 x_base            # move/move_zoom: ground-plane x (base_footprint) | cal: pixel u
+float32 y_base            # move/move_zoom: ground-plane y (base_footprint) | cal: pixel v
 float32 confidence        # move/move_zoom/cal: best box conf   | img: 0
 float32 coverage          # cal: bbox frac of frame   | move/move_zoom/img: 0
 float32 near_x1           # move/move_zoom: nearest corner x     | cal/img: 0
@@ -15,6 +15,9 @@ float32 near_x2           # move/move_zoom: 2nd nearest corner x | cal/img: 0
 float32 near_y2
 float32 box_px            # move/move_zoom: longer bbox side, px | cal/img: 0
 float32 focal_px          # move/move_zoom: focal length of that image, px | cal/img: 0
+float32 ray_x             # move/move_zoom: unit pixel ray of the box centre (base_footprint) | else 0
+float32 ray_y
+float32 ray_z
 ---
 # Feedback
 float32 progress

@@ -80,7 +80,7 @@ class YoloDetectNode(Node):
         self.EO_DEVICE = "/dev/arm_cam"
 
         self.BURST_SIZE = 5
-        self.DETECT_ATTEMPTS = 2
+        self.DETECT_ATTEMPTS = 1
         self.SHARP_SCALE = 0.5
         self.FOCUS = 535.0
         self.FOCUS_SETTLE = 0.5
@@ -91,21 +91,22 @@ class YoloDetectNode(Node):
         self.CAPTURE_SETTLE = 1.0            # s; wait before every capture so arm/body vibration decays after motion
         # (exposure_absolute in 100 us units, gain 0-100). Brightness above 16 ms comes from gain,
         # not longer exposure, so the bright frames don't pick up vibration blur.
-        self.HDR_BRACKETS = [(10, 0), (40, 0), (160, 0), (160, 60)]
-        self.HDR_BURST = 3                   # frames per bracket; sharpest is kept
+        self.HDR_BRACKETS = [(10, 0), (40, 0), (90, 0)]
+        self.HDR_BURST = 2                   # frames per bracket; sharpest is kept
         self.EXPOSURE_SETTLE_FRAMES = 2      # frames discarded after an exposure change
         self.EXPOSURE_MODE_SETTLE = 0.3      # s; wait after switching to manual before writing exposure
         self.HDR_MAX_SHIFT = 20              # px; larger alignment shifts are treated as errors
         self.merge_mertens = cv.createMergeMertens()
         self.align_mtb = cv.createAlignMTB()
 
-        self.DET_SCALE = 0.5
-        self.DET_JPEG_QUALITY = 80
+        self.DET_SCALE = 1.0
+        self.DET_JPEG_QUALITY = 100
 
         self.CAPTURE_WIDTH = 4656          # full 16 MP sensor
         self.CAPTURE_HEIGHT = 3496
         self.IMAGE_SIZE = (2048,1536)      # output size: center crop (zoom) or downscaled full frame
         self.zoom = False                  # set per goal; only "move_zoom" uses the crop
+        self._t_capture_start = time.time()
 
         self.CAPTURE_WIDTH_2 = 640
         self.CAPTURE_HEIGHT_2 = 512
@@ -202,18 +203,19 @@ class YoloDetectNode(Node):
         return False
 
     def set_focus_man(self):
-
-        # manual focus via OpenCV, with startup nudge so the lens actually moves
+        # Manual focus via v4l2 after the stream is open; toggling auto makes the firmware
+        # drop its own focus loop. Startup nudge so the lens actually moves.
         try:
             self.eo_cam.read()                             # prime the stream
         except cv.error:
             pass
-        self.eo_cam.set(cv.CAP_PROP_AUTOFOCUS, 0)
-        time.sleep(0.2)
-        self.eo_cam.set(cv.CAP_PROP_FOCUS, self.FOCUS - 20.0)   # nudge off target
+        self._v4l2_set_any("focus_automatic_continuous=1", "focus_auto=1")
+        self._v4l2_set_any("focus_automatic_continuous=0", "focus_auto=0")
+        self._v4l2_set(f"focus_absolute={int(self.FOCUS) - 20}")   # nudge off target
         time.sleep(0.3)
-        self.eo_cam.set(cv.CAP_PROP_FOCUS, self.FOCUS)          # land on target
-        time.sleep(self.FOCUS_SETTLE)                           # let the lens finish travelling
+        self._v4l2_set(f"focus_absolute={int(self.FOCUS)}")        # land on target
+        time.sleep(self.FOCUS_SETTLE)                               # let the lens finish travelling
+        self.get_logger().info(f"focus readback: {self._v4l2_get_any('focus_absolute')}")
 
     def set_exposure(self):
         # stop the camera from dropping frame rate to lengthen exposure in low light
@@ -274,6 +276,22 @@ class YoloDetectNode(Node):
         except cv.error as e:
             self.get_logger().warning(f"camera read failed: {e}")
             return False, None
+
+    def _drain(self):
+        # Same queue drain as read_fresh_frame, but grab-only (no decode) since the frame is discarded.
+        fps = self.eo_cam.get(cv.CAP_PROP_FPS)
+        period = 1.0 / fps if fps > 0 else 0.1
+        try:
+            for _ in range(10):
+                t0 = time.time()
+                if not self.eo_cam.grab():
+                    return False
+                if time.time() - t0 > 0.5 * period:
+                    return True
+            return True
+        except cv.error as e:
+            self.get_logger().warning(f"camera grab failed: {e}")
+            return False
 
     def sharpness(self, frame):
         # Laplacian variance; only meaningful relative to other frames of the same scene
@@ -357,12 +375,12 @@ class YoloDetectNode(Node):
         # Returns [fused, mid-exposure frame]; the mid frame is the detection fallback.
         brackets = []
         readback = []
+        t_start = time.time()
         try:
             self._set_manual_mode()
             for exp, gain in self.HDR_BRACKETS:
                 readback.append(self._set_manual_exposure(exp, gain))
-                ret, _ = self.read_fresh_frame()          # drain frames taken at the old exposure
-                if not ret:
+                if not self._drain():                     # drop frames taken at the old exposure
                     return []
                 for _ in range(self.EXPOSURE_SETTLE_FRAMES):
                     try:
@@ -378,6 +396,7 @@ class YoloDetectNode(Node):
             self._v4l2_set("gain=0")
             self._set_auto_exposure()
 
+        t_brackets = time.time()
         ref = cv.cvtColor(brackets[len(brackets) // 2], cv.COLOR_BGR2GRAY)
         shifts = []
         for i, b in enumerate(brackets):
@@ -388,15 +407,22 @@ class YoloDetectNode(Node):
 
         fused = self.merge_mertens.process(brackets)
         fused = np.clip(fused * 255.0, 0, 255).astype(np.uint8)
+        t_fused = time.time()
 
         self.get_logger().info(
             "hdr sharpness: " + ", ".join(f"{self.sharpness(b):.0f}" for b in brackets)
             + f" -> fused {self.sharpness(fused):.0f} | shifts px: {shifts}"
             + f" | exposure readback: {readback}")
+        self.get_logger().info(f"timing: brackets {t_brackets - t_start:.2f} s, "
+                               f"align+fuse {t_fused - t_brackets:.2f} s")
         return [fused, brackets[len(brackets) // 2]]
 
     def capture(self):
+        if self._v4l2_get_any("focus_absolute") != int(self.FOCUS):
+            self.get_logger().warn("focus drifted; re-locking")
+            self.set_focus_man()
         time.sleep(self.CAPTURE_SETTLE)
+        self._t_capture_start = time.time()
         if self.USE_HDR:
             frames = self.capture_hdr()
             if frames:
@@ -449,7 +475,10 @@ class YoloDetectNode(Node):
     def _detect(self, frames, min_conf):
         # Try the sharpest frames in order until one yields a detection.
         for img in frames[:self.DETECT_ATTEMPTS]:
+            t0 = time.time()
             results = self.model.predict(img, conf=min_conf, imgsz=(1536, 2048), iou=0.20, show=False)[0]
+            self.get_logger().info(f"timing: detection {time.time() - t0:.2f} s "
+                                   f"(capture started {t0 - self._t_capture_start:.2f} s earlier)")
             self._publish_detection(results)
             best, best_conf = self._best_box(results.boxes, min_conf)
             if best is not None:
@@ -511,6 +540,9 @@ class YoloDetectNode(Node):
         result.near_y2 = 0.0
         result.box_px = 0.0
         result.focal_px = 0.0
+        result.ray_x = 0.0
+        result.ray_y = 0.0
+        result.ray_z = 0.0
         return result
 
     # ---- move: metric detection + nearest corners (arm base frame) ----
@@ -595,6 +627,25 @@ class YoloDetectNode(Node):
         # angular box size for the arm node's range prior: longer side over the active focal length
         result.box_px = float(max(x_max - x_min, y_max - y_min))
         result.focal_px = float(self.FOCAL_LENGTH)
+
+        # Pixel ray of the box centre: the point 1 m from the camera along it, minus the camera
+        # position, converted from the cameratransform frame back to base_footprint (the inverse
+        # of POS_X = -y, POS_Y = x). Valid for targets above the horizon, where the Z = 0
+        # ground point above does not exist.
+        p1 = self.spatial_transformation([[u, v]], "D", 1.0)[0]
+        d = np.array([p1[0] - self.POS_X, p1[1] - self.POS_Y, p1[2] - self.ELEVATION])
+        n = float(np.linalg.norm(d))
+        if np.all(np.isfinite(d)) and n > 1e-6:
+            result.ray_x = float(d[1] / n)
+            result.ray_y = float(-d[0] / n)
+            result.ray_z = float(d[2] / n)
+            # consistency check: the ground point should lie on the same ray
+            g = np.array([x_base - self.POS_X, y_base - self.POS_Y, z_base - self.ELEVATION])
+            if np.all(np.isfinite(g)) and np.linalg.norm(g) > 1e-6:
+                ang = math.degrees(math.acos(float(np.clip(np.dot(d / n, g / np.linalg.norm(g)), -1.0, 1.0))))
+                self.get_logger().info(f"ray vs ground-point direction: {ang:.3f} deg")
+        else:
+            self.get_logger().warn("ray direction not finite; arm node falls back to the ground point")
 
         corner_candidates = []
         for (cx_base, cy_base, cz_base) in all_positions[1:]:

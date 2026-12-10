@@ -23,10 +23,12 @@
 #include <rclcpp/parameter_client.hpp>
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
-#include <geometry_msgs/msg/pose_array.hpp>
 #include <geometry_msgs/msg/twist.hpp>
 #include <moveit/move_group_interface/move_group_interface.h>
 #include <nav_msgs/msg/odometry.hpp>
+#include <nav_msgs/msg/occupancy_grid.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <sensor_msgs/point_cloud2_iterator.hpp>
 
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
@@ -58,21 +60,29 @@ struct ScanLevel {
   int    waist_steps;
 };
 
-struct Candidate {
+// Result of one planned move.
+struct Move {
   double x = 0.0, y = 0.0, yaw = 0.0;
-  double J = 0.0, sigma_r = 0.0, travel = 0.0, r_fin = 0.0, mean_range = 0.0, path_p = 0.0;
+  double mean_range = 0.0, r_fin = 0.0, path_p = 0.0, travel = 0.0;
+  bool   valid = false;        // a stop was found (feasible, or the least-violating fallback)
+  bool   feasible = false;     // both chance constraints hold
+  int    n_feasible = 0;       // feasible candidates found
+  int    n_blocked = 0;        // candidates removed by the costmap
 };
 
-struct PlannerParams {
-  double lambda1, lambda2, lambda3;
-  double r_clear;        // endpoint mask: P_pct distance to the hypotheses must exceed this
-  double path_clear;     // path mask: P_pct distance of the straight path must be at least this
+struct MoveParams {
+  double r_clear;        // m, endpoint: P_pct distance to the hypotheses >= r_clear
+  double path_clear;     // m, path: P_pct distance of the straight path >= R' = min(R, start P_pct)
   double pct;            // percentile p
   double grid_radius, grid_step;
-  double sigma_bearing;  // rad, per detection
-  double dets_per_view;  // detections taken at each stop (refine_target takes two)
-  double sigma_cap;      // m, sigma_r when the geometry gives no range information
+  double max_travel;     // m, travel cap per move
+  double det_range;      // m, fallback stops must be within this of the hypothesis median
+  double z_quantile;     // one-sided quantile for the approach-line start, 1.645
+  double line_step;      // m, approach-line outward step
 };
+
+// One horizontal bearing line: camera xy and unit horizontal direction.
+struct BearingLine { double cx, cy, ex, ey; };
 
 // Percentile with linear interpolation (numpy default). Sorts v.
 inline double percentile(std::vector<double> &v, double p)
@@ -115,17 +125,18 @@ inline double range_sigma(const double I[3], double ux, double uy, double cap)
   return std::min(cap, std::sqrt(std::max(0.0, v)));
 }
 
-// View-1 hypotheses. Sample target height z ~ U(0, h) and elevation error eps ~ N(eps_mean, eps_sd);
+// View-1 hypotheses (protocol step 2). Sample target height z ~ U(0, min(h, z_max)) and elevation
+// error eps ~ N(eps_mean, eps_sd);
 // the true depression phi + eps gives horizontal distance d = (h - z)/tan(phi + eps) and slant
 // range rho = (h - z)/sin(phi + eps). Keep samples whose implied size (box angle x rho) is in
 // [w_min, w_max], weight by rho, resample, and place along the bearing with sideways jitter
 // d * sigma_bearing. Returns the number of accepted samples before resampling.
-inline int first_view_hypotheses(double cx, double cy, double h, double bearing, double depression,
-                                 double size_rad, double eps_mean, double eps_sd, double sigma_bearing,
-                                 double w_min, double w_max, int n_out, std::mt19937 &rng,
-                                 std::vector<Hyp> &out)
+inline int first_view_hypotheses(double cx, double cy, double h, double z_max, double bearing,
+                                 double depression, double size_rad, double eps_mean, double eps_sd,
+                                 double sigma_bearing, double w_min, double w_max, int n_out,
+                                 std::mt19937 &rng, std::vector<Hyp> &out)
 {
-  std::uniform_real_distribution<double> unif_z(0.0, h);
+  std::uniform_real_distribution<double> unif_z(0.0, std::min(h, z_max));
   std::normal_distribution<double> eps(eps_mean, eps_sd);
   std::normal_distribution<double> unit(0.0, 1.0);
 
@@ -174,73 +185,166 @@ inline void gaussian_hypotheses(double mx, double my, const double S[3], int n,
   }
 }
 
-// Grid search of J(s) = mean sigma_r + l1*travel + l2*r0/(r_fin - r_clear) + l3*mean range around
-// the robot. sigma_r: 2D bearing-only information of the previous views plus the candidate, per
-// hypothesis. Masks: r_fin = P_pct distance <= r_clear, and the straight path robot -> s passing
-// within path_clear (P_pct). A robot already inside path_clear may not get closer. Returns the
-// number of feasible candidates; best is valid when > 0.
-inline int plan_next_view(const std::vector<Hyp> &hyps, const std::vector<std::array<double, 2>> &views,
-                          double rx, double ry, double r0, const PlannerParams &P, Candidate &best)
+// P_pct of the distances from x to the hypotheses, P_pct of the straight path x0 -> x, and the
+// mean distance. dist/seg are scratch buffers of size N.
+inline void move_stats(const std::vector<Hyp> &hyps, double x0, double y0, double x, double y,
+                       double pct, std::vector<double> &dist, std::vector<double> &seg,
+                       double &mean_range, double &r_fin, double &path_p)
 {
   const size_t n = hyps.size();
-  if (n == 0) return 0;
-  const double inv_var = 1.0 / (P.sigma_bearing * P.sigma_bearing);
-
-  std::vector<std::array<double, 3>> I_prev(n);
-  double mx = 0.0, my = 0.0;
+  double sum = 0.0;
   for (size_t k = 0; k < n; ++k) {
-    double I[3] = {0.0, 0.0, 0.0};
-    for (const auto &v : views) add_bearing_info(v[0], v[1], hyps[k].x, hyps[k].y, inv_var, I);
-    I_prev[k] = {I[0], I[1], I[2]};
-    mx += hyps[k].x / static_cast<double>(n);
-    my += hyps[k].y / static_cast<double>(n);
+    dist[k] = std::hypot(hyps[k].x - x, hyps[k].y - y);
+    seg[k]  = point_segment_dist(x0, y0, x, y, hyps[k].x, hyps[k].y);
+    sum += dist[k];
   }
+  mean_range = sum / static_cast<double>(n);
+  r_fin  = percentile(dist, pct);
+  path_p = percentile(seg, pct);
+}
+
+// Path radius actually applied: R, or the robot's own P_pct distance if it already starts inside R.
+inline double path_requirement(const std::vector<Hyp> &hyps, double x0, double y0, const MoveParams &P)
+{
+  std::vector<double> d0(hyps.size());
+  for (size_t k = 0; k < hyps.size(); ++k) d0[k] = std::hypot(hyps[k].x - x0, hyps[k].y - y0);
+  return std::min(P.path_clear, percentile(d0, P.pct));
+}
+
+// Move rule (protocol step 3): over a grid around the robot, minimise the mean distance to the
+// hypotheses subject to P_pct{d_i} >= r_clear and P_pct{m_i} >= R'. Ties go to shorter travel.
+// blocked(x, y) removes stops on obstacles. If nothing is feasible, return the least-violating
+// unblocked stop within det_range of the hypothesis median (feasible = false).
+template <class Blocked>
+inline Move plan_move(const std::vector<Hyp> &hyps, double x0, double y0, const MoveParams &P,
+                      Blocked blocked)
+{
+  Move best, fallback;
+  const size_t n = hyps.size();
+  if (n == 0) return best;
+
+  std::vector<double> xs, ys;
+  double mx = 0.0, my = 0.0;
+  for (const auto &q : hyps) { xs.push_back(q.x); ys.push_back(q.y); mx += q.x; my += q.y; }
+  mx /= static_cast<double>(n); my /= static_cast<double>(n);
+  const double medx = percentile(xs, 50.0), medy = percentile(ys, 50.0);
+  const double path_req = path_requirement(hyps, x0, y0, P);
 
   std::vector<double> dist(n), seg(n);
-  for (size_t k = 0; k < n; ++k) dist[k] = std::hypot(hyps[k].x - rx, hyps[k].y - ry);
-  const double path_req = std::min(P.path_clear, percentile(dist, P.pct));
-
-  int feasible = 0;
-  best.J = std::numeric_limits<double>::infinity();
-  const int m = static_cast<int>(std::floor(P.grid_radius / P.grid_step));
+  double best_obj = std::numeric_limits<double>::infinity();
+  double best_viol = -std::numeric_limits<double>::infinity();
+  const double radius = std::min(P.grid_radius, P.max_travel);
+  const int m = static_cast<int>(std::floor(radius / P.grid_step));
   for (int i = -m; i <= m; ++i) {
     for (int j = -m; j <= m; ++j) {
       const double ox = P.grid_step * i, oy = P.grid_step * j;
       const double travel = std::hypot(ox, oy);
-      if (travel > P.grid_radius) continue;
-      const double sx = rx + ox, sy = ry + oy;
+      if (travel > radius) continue;
+      const double x = x0 + ox, y = y0 + oy;
+      if (blocked(x, y)) { ++best.n_blocked; continue; }
 
-      double sum_r = 0.0;
-      for (size_t k = 0; k < n; ++k) {
-        dist[k] = std::hypot(hyps[k].x - sx, hyps[k].y - sy);
-        seg[k]  = point_segment_dist(rx, ry, sx, sy, hyps[k].x, hyps[k].y);
-        sum_r  += dist[k];
-      }
-      const double mean_range = sum_r / static_cast<double>(n);
-      const double r_fin = percentile(dist, P.pct);
-      if (r_fin <= P.r_clear) continue;
-      const double path_p = percentile(seg, P.pct);
-      if (path_p < path_req) continue;
+      double mean_range, r_fin, path_p;
+      move_stats(hyps, x0, y0, x, y, P.pct, dist, seg, mean_range, r_fin, path_p);
+      const Move cand{x, y, std::atan2(my - y, mx - x), mean_range, r_fin, path_p, travel,
+                      true, false, 0, 0};
 
-      double sum_sig = 0.0;
-      for (size_t k = 0; k < n; ++k) {
-        const double dx = hyps[k].x - sx, dy = hyps[k].y - sy;
-        const double r = std::hypot(dx, dy);
-        double I[3] = {I_prev[k][0], I_prev[k][1], I_prev[k][2]};
-        add_bearing_info(sx, sy, hyps[k].x, hyps[k].y, P.dets_per_view * inv_var, I);
-        sum_sig += (r > 1e-6) ? range_sigma(I, dx / r, dy / r, P.sigma_cap) : P.sigma_cap;
-      }
-      const double sigma_r = sum_sig / static_cast<double>(n);
-
-      const double J = sigma_r + P.lambda1 * travel + P.lambda2 * r0 / (r_fin - P.r_clear)
-                     + P.lambda3 * mean_range;
-      ++feasible;
-      if (J < best.J) {
-        best = {sx, sy, std::atan2(my - sy, mx - sx), J, sigma_r, travel, r_fin, mean_range, path_p};
+      if (r_fin >= P.r_clear && path_p >= path_req) {
+        ++best.n_feasible;
+        const double obj = mean_range + 1e-6 * travel;   // travel only breaks ties
+        if (obj < best_obj) {
+          best_obj = obj;
+          const int nf = best.n_feasible, nb = best.n_blocked;
+          best = cand; best.feasible = true; best.n_feasible = nf; best.n_blocked = nb;
+        }
+      } else if (std::hypot(x - medx, y - medy) <= P.det_range) {
+        const double viol = std::min(r_fin - P.r_clear, path_p - path_req);
+        if (viol > best_viol) { best_viol = viol; fallback = cand; }
       }
     }
   }
-  return feasible;
+  if (best.feasible) return best;
+  const int nb = best.n_blocked;
+  fallback.feasible = false; fallback.n_feasible = 0; fallback.n_blocked = nb;
+  return fallback;
+}
+
+// Approach-line search (protocol step 8): candidates x(D) = p - D v on the line from the robot to
+// the estimate, starting at D0 = r_clear + z_quantile * sigma_r and stepping D outward until both
+// sampled constraints hold and the stop is unblocked. Travel is capped at max_travel. Returns
+// feasible = false if no D short of the robot's current distance works.
+template <class Blocked>
+inline Move plan_approach_line(const std::vector<Hyp> &hyps, double x0, double y0, double px, double py,
+                               double sigma_r, const MoveParams &P, Blocked blocked)
+{
+  Move out;
+  const size_t n = hyps.size();
+  const double dx = px - x0, dy = py - y0;
+  const double rho = std::hypot(dx, dy);
+  if (n == 0 || rho < 1e-6) return out;
+  const double vx = dx / rho, vy = dy / rho;
+  const double path_req = path_requirement(hyps, x0, y0, P);
+
+  std::vector<double> dist(n), seg(n);
+  const double D0 = P.r_clear + P.z_quantile * sigma_r;
+  for (double D = std::max(D0, rho - P.max_travel); D < rho; D += P.line_step) {
+    const double x = px - D * vx, y = py - D * vy;
+    if (blocked(x, y)) { ++out.n_blocked; continue; }
+    double mean_range, r_fin, path_p;
+    move_stats(hyps, x0, y0, x, y, P.pct, dist, seg, mean_range, r_fin, path_p);
+    if (r_fin >= P.r_clear && path_p >= path_req) {
+      const int nb = out.n_blocked;
+      out = Move{x, y, std::atan2(vy, vx), mean_range, r_fin, path_p, std::hypot(x - x0, y - y0),
+                 true, true, 1, nb};
+      return out;
+    }
+  }
+  return out;
+}
+
+// Weighted least-squares intersection of horizontal bearing lines (the midpoint for two), in two
+// passes with w = 1/t^2, t the horizontal distance along each line. Rejects horizontal parallax
+// below min_parallax, a point behind a camera, or a line missing the point by more than gap_tol.
+inline bool triangulate_xy(const std::vector<BearingLine> &lines, double min_parallax, double gap_tol,
+                           double p[2], double &gap_max, double &parallax)
+{
+  const size_t n = lines.size();
+  gap_max = 0.0; parallax = 0.0;
+  if (n < 2) return false;
+  for (size_t i = 0; i < n; ++i) {
+    for (size_t j = i + 1; j < n; ++j) {
+      const double c = std::clamp(lines[i].ex * lines[j].ex + lines[i].ey * lines[j].ey, -1.0, 1.0);
+      parallax = std::max(parallax, std::acos(c));
+    }
+  }
+  if (parallax < min_parallax) return false;
+
+  std::vector<double> w(n, 1.0);
+  for (int iter = 0; iter < 2; ++iter) {
+    double A[3] = {0.0, 0.0, 0.0}, b[2] = {0.0, 0.0};   // A = [a00 a01; a01 a11]
+    for (size_t i = 0; i < n; ++i) {
+      const auto &L = lines[i];
+      const double P00 = 1.0 - L.ex * L.ex, P01 = -L.ex * L.ey, P11 = 1.0 - L.ey * L.ey;
+      A[0] += w[i] * P00; A[1] += w[i] * P01; A[2] += w[i] * P11;
+      b[0] += w[i] * (P00 * L.cx + P01 * L.cy);
+      b[1] += w[i] * (P01 * L.cx + P11 * L.cy);
+    }
+    const double det = A[0] * A[2] - A[1] * A[1];
+    const double scale = 0.5 * (A[0] + A[2]);
+    if (scale <= 0.0 || det < 1e-6 * scale * scale) return false;
+    p[0] = ( A[2] * b[0] - A[1] * b[1]) / det;
+    p[1] = (-A[1] * b[0] + A[0] * b[1]) / det;
+    for (size_t i = 0; i < n; ++i) {
+      const double t = (p[0] - lines[i].cx) * lines[i].ex + (p[1] - lines[i].cy) * lines[i].ey;
+      if (t <= 0.0) return false;                      // behind the camera
+      const double tc = std::max(t, 0.2);
+      w[i] = 1.0 / (tc * tc);
+    }
+  }
+  for (const auto &L : lines) {
+    const double qx = p[0] - L.cx, qy = p[1] - L.cy;
+    gap_max = std::max(gap_max, std::fabs(qx * L.ey - qy * L.ex));
+  }
+  return gap_max <= gap_tol;
 }
 
 // Wrist levels that leave no gap on the ground from the steepest level out to r_far.
@@ -295,8 +399,9 @@ inline std::vector<ScanLevel> plan_scan_levels(double d_ref, double w_ref, doubl
 enum class ScanState {
   FULL_SCAN,
   PLAN_VIEW,
+  APPROACH_LINE,
+  BASELINE_STEP,
   EVALUATE_DISTANCE,
-  NAV2_APPROACH,
   VELOCITY_APPROACH,
   LOCAL_RECOVERY,
   FINAL_INSPECTION,
@@ -310,6 +415,7 @@ struct Ray {
   double u[3];
   double h;          // camera height above the detection's ground plane
   double size_rad;   // longer box side / focal length (0 if unknown)
+  int    seq;        // order of detection since acquisition
 };
 
 struct ScanContext {
@@ -325,8 +431,13 @@ struct ScanContext {
 
   bool   triangulated = false;  // target from the multi-ray solution (cov_xy valid)
   double cov_xy[3] = {0.0, 0.0, 0.0};   // horizontal covariance of the estimate (xx, xy, yy)
-  int    planner_moves = 0;
-  double r0 = 0.0;              // ground-plane range at acquisition (planner normaliser)
+  int    planner_moves = 0;     // moves since acquisition or the last cap
+  int    cap_hits = 0;          // times the move cap was reached
+  double r0 = 0.0;              // ground-plane range at acquisition (logged only)
+
+  int    next_seq = 0;
+  bool   z_localised = false;   // height now from the localised rays only
+  int    z_from_seq = -1;       // first ray with sigma_r <= sigma_need
 
   double x_base_last = 0.0;
   double y_base_last = 0.0;
@@ -401,7 +512,19 @@ public:
 
     webrtc_pub_ = this->create_publisher<go2_interfaces::msg::WebRtcReq>("/webrtc_req", 10);
 
-    hyp_pub_ = this->create_publisher<geometry_msgs::msg::PoseArray>("triangulation_hypotheses", 1);
+    // Hypothesis cloud and chosen stop at every planned move, for data collection.
+    hyp_pub_  = this->create_publisher<sensor_msgs::msg::PointCloud2>("triangulation_hypotheses", 10);
+    stop_pub_ = this->create_publisher<geometry_msgs::msg::PoseStamped>("triangulation_stop", 10);
+
+    // Planned stops on cells at or above this cost are removed (OccupancyGrid scale: 1-98
+    // inflation, 99 inscribed, 100 lethal). 1 = any inflated cell.
+    costmap_block_cost_ = this->declare_parameter<int>("costmap_block_cost", 1);
+    costmap_sub_ = this->create_subscription<nav_msgs::msg::OccupancyGrid>(
+      "/local_costmap/costmap", rclcpp::QoS(1).transient_local(),
+      [this](nav_msgs::msg::OccupancyGrid::ConstSharedPtr msg) {
+        std::lock_guard<std::mutex> lock(costmap_mutex_);
+        costmap_ = msg;
+      });
 
     joint_single_pub_ = this->create_publisher<interbotix_xs_msgs::msg::JointSingleCommand>(
       "/vx300s/commands/joint_single", 10);
@@ -719,16 +842,10 @@ private:
 
   // === Triangulation ========================================================
 
-  static double dot3(const double a[3], const double b[3])
-  {
-    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
-  }
-
-  // Ray through the camera and the detection's ground-plane point. The YOLO node
-  // projects the pixel with the calibrated camera model; any point on that
-  // projection ray maps back to the same pixel, so camera origin -> ground point
-  // is the pixel ray without re-implementing the intrinsics here. Call while the
-  // arm and base are still at the detection pose.
+  // Viewing ray of the latest detection in odom: camera origin plus the pixel ray the YOLO node
+  // returns (base_footprint, rotated into odom). Older results without a ray fall back to
+  // camera -> ground point, which only exists for rays that descend. Call while the arm and base
+  // are still at the detection pose.
   bool make_ray(double xb, double yb, Ray &ray)
   {
     if (!tf_buffer_) return false;
@@ -737,17 +854,24 @@ private:
       auto T_cam = tf_buffer_->lookupTransform("odom", cam_link_, tf2::TimePointZero);
       tf2::Transform Tf;
       tf2::fromMsg(T_fp.transform, Tf);
-      const tf2::Vector3 g = Tf * tf2::Vector3(xb, yb, 0.0);
       const tf2::Vector3 c(T_cam.transform.translation.x,
                            T_cam.transform.translation.y,
                            T_cam.transform.translation.z);
-      tf2::Vector3 d = g - c;
-      if (d.length() < 1e-3 || d.z() > -1e-3) return false;   // ray must descend to the ground point
-      ray.h = c.z() - g.z();
+      tf2::Vector3 d;
+      if (last_det_has_ray_) {
+        d = Tf.getBasis() * tf2::Vector3(last_det_ray_[0], last_det_ray_[1], last_det_ray_[2]);
+      } else {
+        const tf2::Vector3 g = Tf * tf2::Vector3(xb, yb, 0.0);
+        d = g - c;
+        if (d.length() < 1e-3 || d.z() > -1e-3) return false;   // ground-point ray must descend
+      }
+      if (d.length() < 1e-6) return false;
+      ray.h = c.z() - Tf.getOrigin().z();       // footprint is level and on the floor
       d.normalize();
       ray.c[0] = c.x(); ray.c[1] = c.y(); ray.c[2] = c.z();
       ray.u[0] = d.x(); ray.u[1] = d.y(); ray.u[2] = d.z();
       ray.size_rad = last_det_size_rad_;
+      ray.seq = -1;
       return true;
     } catch (const tf2::TransformException & ex) {
       RCLCPP_WARN(get_logger(), "[Ray] TF lookup failed: %s", ex.what());
@@ -755,110 +879,112 @@ private:
     }
   }
 
-  // Solve A p = b for a symmetric 3x3 A by Cramer's rule; reject near-singular A.
-  static bool solve3(const double A[9], const double b[3], double p[3])
+  static double ray_depression(const Ray &r)
   {
-    const double det =
-        A[0]*(A[4]*A[8] - A[5]*A[7])
-      - A[1]*(A[3]*A[8] - A[5]*A[6])
-      + A[2]*(A[3]*A[7] - A[4]*A[6]);
-    const double scale = (A[0] + A[4] + A[8]) / 3.0;
-    if (scale <= 0.0 || std::fabs(det) < 1e-6 * scale * scale * scale) return false;
-    p[0] = ( b[0]*(A[4]*A[8] - A[5]*A[7]) - A[1]*(b[1]*A[8] - A[5]*b[2]) + A[2]*(b[1]*A[7] - A[4]*b[2])) / det;
-    p[1] = ( A[0]*(b[1]*A[8] - A[5]*b[2]) - b[0]*(A[3]*A[8] - A[5]*A[6]) + A[2]*(A[3]*b[2] - b[1]*A[6])) / det;
-    p[2] = ( A[0]*(A[4]*b[2] - b[1]*A[7]) - A[1]*(A[3]*b[2] - b[1]*A[6]) + b[0]*(A[3]*A[7] - A[4]*A[6])) / det;
+    return std::atan2(-r.u[2], std::hypot(r.u[0], r.u[1]));
+  }
+
+  // Single-detection target point in odom. A ray that descends gives its ground point (z = 0);
+  // a ray at or above the horizon has none, so use the point high_aim_range_ out along it.
+  bool detection_point_odom(double xb, double yb, double &x, double &y, double &z)
+  {
+    if (!last_det_high_) {
+      if (!std::isfinite(xb) || !std::isfinite(yb) || !transform_arm_point_to_odom(xb, yb, x, y)) {
+        return false;
+      }
+      z = 0.0;
+      return true;
+    }
+    Ray r;
+    if (!make_ray(xb, yb, r)) return false;
+    const double hn = std::hypot(r.u[0], r.u[1]);
+    if (hn < 1e-6) return false;
+    const double s = high_aim_range_ / hn;
+    x = r.c[0] + r.u[0] * s;
+    y = r.c[1] + r.u[1] * s;
+    z = r.c[2] + r.u[2] * s;
     return true;
   }
 
-  // Weighted least-squares intersection of N rays (the midpoint for N = 2):
-  // (sum w_i P_i) p = sum w_i P_i c_i, with P_i = I - u_i u_i^T and w_i = 1/t_i^2,
-  // t_i = distance along ray i. Rejects too little parallax, a point behind a
-  // camera, rays that miss each other by more than ray_gap_tol_, or an
-  // implausible height.
-  bool triangulate_rays(const std::vector<Ray> &rays, double p[3], double &gap_max, double &parallax) const
-  {
-    const size_t n = rays.size();
-    if (n < 2) return false;
-
-    parallax = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-      for (size_t j = i + 1; j < n; ++j) {
-        const double cosang = std::clamp(dot3(rays[i].u, rays[j].u), -1.0, 1.0);
-        parallax = std::max(parallax, std::acos(cosang));
-      }
-    }
-    if (parallax < min_parallax_rad_) return false;
-
-    std::vector<double> w(n, 1.0);
-    for (int iter = 0; iter < 2; ++iter) {           // second pass re-weights by range
-      double A[9] = {0.0}, b[3] = {0.0, 0.0, 0.0};
-      for (size_t i = 0; i < n; ++i) {
-        const double *u = rays[i].u, *c = rays[i].c;
-        for (int r = 0; r < 3; ++r) {
-          for (int k = 0; k < 3; ++k) {
-            const double P = (r == k ? 1.0 : 0.0) - u[r] * u[k];
-            A[3*r + k] += w[i] * P;
-            b[r]       += w[i] * P * c[k];
-          }
-        }
-      }
-      if (!solve3(A, b, p)) return false;
-      for (size_t i = 0; i < n; ++i) {
-        const double pc[3] = { p[0] - rays[i].c[0], p[1] - rays[i].c[1], p[2] - rays[i].c[2] };
-        const double t = dot3(rays[i].u, pc);
-        if (t <= 0.0) return false;                    // behind the camera
-        const double tc = std::max(t, 0.2);
-        w[i] = 1.0 / (tc * tc);
-      }
-    }
-
-    gap_max = 0.0;
-    for (const auto &r : rays) {
-      const double pc[3] = { p[0] - r.c[0], p[1] - r.c[1], p[2] - r.c[2] };
-      const double t = dot3(r.u, pc);
-      gap_max = std::max(gap_max, std::sqrt(std::max(0.0, dot3(pc, pc) - t * t)));
-    }
-    if (gap_max > ray_gap_tol_) return false;
-    if (p[2] < min_target_z_ || p[2] > max_target_z_) return false;
-    return true;
-  }
-
-  // Add the ray from a fresh detection and re-solve the target. Falls back to the
-  // detection's ground-plane point when triangulation is not yet possible or fails.
+  // Add the ray from a fresh detection and re-solve. Horizontal position from the rays' bearings
+  // only (odometry has no z, so heights from different poses don't agree). Falls back to the
+  // single-detection point when triangulation is not possible or is rejected.
   void update_target_from_detection(double xb, double yb, ScanContext &ctx)
   {
     Ray ray;
     if (make_ray(xb, yb, ray)) {
+      ray.seq = ctx.next_seq++;
       ctx.rays.push_back(ray);
       if (ctx.rays.size() > max_rays_) ctx.rays.erase(ctx.rays.begin());
     }
 
-    double p[3], gap = 0.0, parallax = 0.0;
-    if (triangulate_rays(ctx.rays, p, gap, parallax)) {
+    std::vector<nv::BearingLine> lines;
+    for (const auto &r : ctx.rays) {
+      const double hn = std::hypot(r.u[0], r.u[1]);
+      if (hn > 1e-6) lines.push_back({r.c[0], r.c[1], r.u[0] / hn, r.u[1] / hn});
+    }
+
+    double p[2], gap = 0.0, parallax = 0.0;
+    if (nv::triangulate_xy(lines, min_parallax_rad_, ray_gap_tol_, p, gap, parallax)) {
       ctx.target_x_odom = p[0];
       ctx.target_y_odom = p[1];
-      ctx.target_z_odom = p[2];
       update_covariance(ctx);
+      update_height(ctx);
       RCLCPP_INFO(get_logger(),
-        "[Triangulate] %zu rays: target (%.3f, %.3f, z=%.3f) odom, parallax %.1f deg, max gap %.3f m, "
-        "cov xx %.4f xy %.4f yy %.4f m^2",
-        ctx.rays.size(), p[0], p[1], p[2], parallax * 180.0 / M_PI, gap,
-        ctx.cov_xy[0], ctx.cov_xy[1], ctx.cov_xy[2]);
+        "[Triangulate] %zu rays: target (%.3f, %.3f) odom, z=%.3f (%s), parallax %.1f deg, "
+        "max horizontal gap %.3f m, cov xx %.4f xy %.4f yy %.4f m^2",
+        ctx.rays.size(), p[0], p[1], ctx.target_z_odom,
+        ctx.z_localised ? "localised rays" : "all rays, aiming only",
+        parallax * 180.0 / M_PI, gap, ctx.cov_xy[0], ctx.cov_xy[1], ctx.cov_xy[2]);
     } else {
       ctx.triangulated = false;
-      double ox, oy;
-      if (transform_arm_point_to_odom(xb, yb, ox, oy)) {
+      double ox, oy, oz;
+      if (detection_point_odom(xb, yb, ox, oy, oz)) {
         ctx.target_x_odom = ox;
         ctx.target_y_odom = oy;
-        ctx.target_z_odom = 0.0;
+        ctx.target_z_odom = oz;
       }
       RCLCPP_INFO(get_logger(),
-        "[Triangulate] %zu rays, single-ray estimate (%.3f, %.3f) odom (parallax %.1f deg, gap %.3f m)",
-        ctx.rays.size(), ctx.target_x_odom, ctx.target_y_odom, parallax * 180.0 / M_PI, gap);
+        "[Triangulate] %zu rays, single-ray estimate (%.3f, %.3f, z=%.3f) odom%s "
+        "(parallax %.1f deg, horizontal gap %.3f m)",
+        ctx.rays.size(), ctx.target_x_odom, ctx.target_y_odom, ctx.target_z_odom,
+        last_det_high_ ? ", ray above horizon" : "", parallax * 180.0 / M_PI, gap);
     }
     last_known_x_odom_ = ctx.target_x_odom;
     last_known_y_odom_ = ctx.target_y_odom;
     last_known_z_odom_ = ctx.target_z_odom;
+  }
+
+  // Target height. Each ray's height where it passes the horizontal estimate; once a ray first
+  // brings sigma_r to sigma_need or below, only that ray and later ones are averaged (these come
+  // from close poses on about the same floor). Before that, all rays are averaged, for aiming only.
+  void update_height(ScanContext &ctx)
+  {
+    double rx, ry, ryaw;
+    if (!ctx.z_localised && ctx.triangulated && !ctx.rays.empty() &&
+        get_robot_pose_odom(rx, ry, ryaw) && range_sigma_from(ctx, rx, ry) <= sigma_need_) {
+      ctx.z_localised = true;
+      ctx.z_from_seq = ctx.rays.back().seq;
+      RCLCPP_INFO(get_logger(), "[Height] localised at ray %d; height from this ray on", ctx.z_from_seq);
+    }
+
+    double sum = 0.0;
+    int n = 0;
+    for (const auto &r : ctx.rays) {
+      if (ctx.z_localised && r.seq < ctx.z_from_seq) continue;
+      const double hn = std::hypot(r.u[0], r.u[1]);
+      if (hn < 1e-6) continue;
+      const double t = ((ctx.target_x_odom - r.c[0]) * r.u[0] + (ctx.target_y_odom - r.c[1]) * r.u[1]) / hn;
+      if (t <= 0.0) continue;
+      sum += r.c[2] + r.u[2] * t / hn;
+      ++n;
+    }
+    if (n == 0) return;
+    ctx.target_z_odom = sum / static_cast<double>(n);
+    if (ctx.z_localised && (ctx.target_z_odom < min_target_z_ || ctx.target_z_odom > max_target_z_)) {
+      RCLCPP_WARN(get_logger(), "[Height] z = %.3f m outside [%.2f, %.2f] m",
+                  ctx.target_z_odom, min_target_z_, max_target_z_);
+    }
   }
 
   // Horizontal covariance of the triangulated estimate from the bearings of all rays (2D
@@ -866,7 +992,7 @@ private:
   void update_covariance(ScanContext &ctx) const
   {
     double I[3] = {0.0, 0.0, 0.0};
-    const double inv_var = 1.0 / (sigma_bearing_ * sigma_bearing_);
+    const double inv_var = 1.0 / (sigma_bearing_cov_ * sigma_bearing_cov_);
     for (const auto &r : ctx.rays) {
       nv::add_bearing_info(r.c[0], r.c[1], ctx.target_x_odom, ctx.target_y_odom, inv_var, I);
     }
@@ -891,8 +1017,8 @@ private:
 
   // === Next-view planning ===================================================
 
-  // Hypotheses for the planner: N(p, cov) once triangulated, otherwise the view-1 model from the
-  // latest ray (height and elevation-error prior, box-size window).
+  // Hypotheses for the planner: N(p, cov) once triangulated (protocol step 6), otherwise the view-1
+  // model from the latest ray (step 2). False if the view-1 cloud is empty.
   bool build_hypotheses(const ScanContext &ctx)
   {
     if (ctx.triangulated) {
@@ -908,50 +1034,112 @@ private:
 
     const Ray &r = ctx.rays.back();
     const double bearing    = std::atan2(r.u[1], r.u[0]);
-    const double depression = std::atan2(-r.u[2], std::hypot(r.u[0], r.u[1]));
-    int accepted = nv::first_view_hypotheses(r.c[0], r.c[1], r.h, bearing, depression, r.size_rad,
+    const double depression = ray_depression(r);
+    int accepted = nv::first_view_hypotheses(r.c[0], r.c[1], r.h, r.h, bearing, depression, r.size_rad,
                                              eps_mean_, eps_sd_, sigma_bearing_, size_min_, size_max_,
                                              n_hypotheses_, rng_, hyps_);
+    bool fallback = false;
     if (accepted < min_accepted_) {
+      // No size check: cap the height so draws near the camera don't put hypotheses beside the robot.
       RCLCPP_WARN(get_logger(),
-        "[Hypotheses] size window kept %d samples (box %.4f rad); using height/elevation prior only",
-        accepted, r.size_rad);
-      accepted = nv::first_view_hypotheses(r.c[0], r.c[1], r.h, bearing, depression, r.size_rad,
+        "[Hypotheses] size window kept %d draws (box %.4f rad); redrawing with z <= %.2f m, no size check",
+        accepted, r.size_rad, z_cap_);
+      accepted = nv::first_view_hypotheses(r.c[0], r.c[1], r.h, z_cap_, bearing, depression, r.size_rad,
                                            eps_mean_, eps_sd_, sigma_bearing_,
                                            0.0, std::numeric_limits<double>::infinity(),
                                            n_hypotheses_, rng_, hyps_);
+      fallback = true;
     }
+    if (hyps_.empty()) return false;
 
     std::vector<double> d;
     for (const auto &q : hyps_) d.push_back(std::hypot(q.x - r.c[0], q.y - r.c[1]));
     const double p5 = nv::percentile(d, 5.0), p50 = nv::percentile(d, 50.0), p95 = nv::percentile(d, 95.0);
     RCLCPP_INFO(get_logger(),
       "[Hypotheses] view 1: cam (%.3f, %.3f) h %.3f m, bearing %.2f deg, depression %.2f deg, "
-      "box %.4f rad, ground-plane range %.2f m; accepted %d; range P5/P50/P95 %.2f/%.2f/%.2f m",
+      "box %.4f rad, ground-plane range %.2f m; accepted %d%s; range P5/P50/P95 %.2f/%.2f/%.2f m",
       r.c[0], r.c[1], r.h, bearing * 180.0 / M_PI, depression * 180.0 / M_PI, r.size_rad,
-      r.h / std::tan(std::max(depression, 1e-3)), accepted, p5, p50, p95);
-    return !hyps_.empty();
+      r.h / std::tan(std::max(depression, 1e-3)), accepted, fallback ? " (z-cap fallback)" : "",
+      p5, p50, p95);
+    return true;
   }
 
-  void publish_hypotheses()
+  // Hypothesis cloud as PointCloud2 (odom): x, y, z = 0, and the move index so a bag can be
+  // split by move.
+  void publish_hypotheses(int move)
   {
-    geometry_msgs::msg::PoseArray msg;
+    sensor_msgs::msg::PointCloud2 msg;
     msg.header.frame_id = "odom";
     msg.header.stamp = this->now();
+    sensor_msgs::PointCloud2Modifier mod(msg);
+    mod.setPointCloud2Fields(4,
+      "x", 1, sensor_msgs::msg::PointField::FLOAT32,
+      "y", 1, sensor_msgs::msg::PointField::FLOAT32,
+      "z", 1, sensor_msgs::msg::PointField::FLOAT32,
+      "move", 1, sensor_msgs::msg::PointField::UINT32);
+    mod.resize(hyps_.size());
+    sensor_msgs::PointCloud2Iterator<float> ix(msg, "x"), iy(msg, "y"), iz(msg, "z");
+    sensor_msgs::PointCloud2Iterator<uint32_t> im(msg, "move");
     for (const auto &q : hyps_) {
-      geometry_msgs::msg::Pose p;
-      p.position.x = q.x;
-      p.position.y = q.y;
-      p.orientation.w = 1.0;
-      msg.poses.push_back(p);
+      *ix = static_cast<float>(q.x); *iy = static_cast<float>(q.y); *iz = 0.0f;
+      *im = static_cast<uint32_t>(move);
+      ++ix; ++iy; ++iz; ++im;
     }
     hyp_pub_->publish(msg);
+  }
+
+  void publish_stop(double x, double y, double yaw)
+  {
+    geometry_msgs::msg::PoseStamped msg;
+    msg.header.frame_id = "odom";
+    msg.header.stamp = this->now();
+    msg.pose.position.x = x;
+    msg.pose.position.y = y;
+    msg.pose.orientation.z = std::sin(0.5 * yaw);
+    msg.pose.orientation.w = std::cos(0.5 * yaw);
+    stop_pub_->publish(msg);
+  }
+
+  // Costmap check for planned stops: true if the local costmap cell under (x, y) [odom] has cost
+  // >= costmap_block_cost_. Cells outside the costmap, and unknown cells, are not blocked.
+  std::function<bool(double, double)> make_blocked_check()
+  {
+    nav_msgs::msg::OccupancyGrid::ConstSharedPtr grid;
+    {
+      std::lock_guard<std::mutex> lock(costmap_mutex_);
+      grid = costmap_;
+    }
+    if (!grid) {
+      RCLCPP_WARN(get_logger(), "[Costmap] no local costmap received; stops not checked");
+      return [](double, double) { return false; };
+    }
+    tf2::Transform T;
+    try {
+      auto tf = tf_buffer_->lookupTransform(grid->header.frame_id, "odom", tf2::TimePointZero);
+      tf2::fromMsg(tf.transform, T);
+    } catch (const tf2::TransformException & ex) {
+      RCLCPP_WARN(get_logger(), "[Costmap] odom->%s failed: %s; stops not checked",
+                  grid->header.frame_id.c_str(), ex.what());
+      return [](double, double) { return false; };
+    }
+    const int threshold = costmap_block_cost_;
+    return [grid, T, threshold](double x, double y) {
+      const tf2::Vector3 q = T * tf2::Vector3(x, y, 0.0);
+      const auto &info = grid->info;
+      const int i = static_cast<int>(std::floor((q.x() - info.origin.position.x) / info.resolution));
+      const int j = static_cast<int>(std::floor((q.y() - info.origin.position.y) / info.resolution));
+      if (i < 0 || j < 0 || i >= static_cast<int>(info.width) || j >= static_cast<int>(info.height)) {
+        return false;
+      }
+      return grid->data[static_cast<size_t>(j) * info.width + static_cast<size_t>(i)] >= threshold;
+    };
   }
 
   // Full frame near the robot, center crop beyond zoom_range_. Only for detections taken after
   // the arm has been aimed at the estimate, so the target is near the image centre.
   std::string detect_mode_for(double x_odom, double y_odom)
   {
+    if (!use_zoom_) return "move";
     double rx, ry, ryaw;
     if (!get_robot_pose_odom(rx, ry, ryaw)) return "move";
     return (std::hypot(x_odom - rx, y_odom - ry) > zoom_range_) ? "move_zoom" : "move";
@@ -985,9 +1173,12 @@ private:
     double w_ref, d_ref, h;
     if (get_joint_position(wrist_joint_name_, w_ref) && get_camera_depression(d_ref, h)) {
       const double w0 = search_wrist_angle_ + 20.0 * deg;
+      // Without zoom the far levels are full frame too, and one is enough if it covers the band.
       auto levels = nv::plan_scan_levels(d_ref, w_ref, d_ref + (w0 - w_ref), h,
-                                         zoom_range_, scan_far_range_, fov_full_, fov_zoom_,
-                                         fov_overlap_, min_zoom_levels_, span, min_steps);
+                                         zoom_range_, scan_far_range_, fov_full_,
+                                         use_zoom_ ? fov_zoom_ : fov_full_, fov_overlap_,
+                                         use_zoom_ ? min_zoom_levels_ : 1, span, min_steps);
+      if (!use_zoom_) for (auto &L : levels) L.zoom = false;
       RCLCPP_INFO(get_logger(), "[Scan] Search pose: wrist %.3f rad, axis %.1f deg down, camera %.3f m",
                   w_ref, d_ref / deg, h);
       for (size_t k = 0; k < levels.size(); ++k) {
@@ -1015,7 +1206,7 @@ private:
     const double offsets[4] = { +20.0 * deg, 0.0, -20.0 * deg, -26.0 * deg };
     std::vector<nv::ScanLevel> levels;
     for (int k = 0; k < 4; ++k) {
-      const bool zoom = k >= 2;
+      const bool zoom = use_zoom_ && k >= 2;
       levels.push_back({0.0, search_wrist_angle_ + offsets[k], zoom, zoom ? 2 * min_steps : min_steps});
     }
     return levels;
@@ -1367,10 +1558,22 @@ private:
     near_x1 = result->near_x1; near_y1 = result->near_y1;
     near_x2 = result->near_x2; near_y2 = result->near_y2;
     last_det_size_rad_ = (result->focal_px > 0.0f) ? result->box_px / result->focal_px : 0.0;
+    const double rn = std::sqrt(result->ray_x * result->ray_x + result->ray_y * result->ray_y +
+                                result->ray_z * result->ray_z);
+    last_det_has_ray_ = rn > 0.5;
+    if (last_det_has_ray_) {
+      last_det_ray_[0] = result->ray_x / rn;
+      last_det_ray_[1] = result->ray_y / rn;
+      last_det_ray_[2] = result->ray_z / rn;
+    }
+    // base_footprint is level, so the ray's depression is asin(-z).
+    last_det_high_ = last_det_has_ray_ && std::asin(-last_det_ray_[2]) < min_depression_;
 
     RCLCPP_INFO(get_logger(),
-      "detect_target [%s]: (%.2f, %.2f) arm base, corners (%.2f,%.2f) (%.2f,%.2f), box %.0f px / f %.0f px",
-      mode.c_str(), x, y, near_x1, near_y1, near_x2, near_y2, result->box_px, result->focal_px);
+      "detect_target [%s]: (%.2f, %.2f) footprint, corners (%.2f,%.2f) (%.2f,%.2f), box %.0f px / f %.0f px, "
+      "ray (%.3f, %.3f, %.3f)%s",
+      mode.c_str(), x, y, near_x1, near_y1, near_x2, near_y2, result->box_px, result->focal_px,
+      result->ray_x, result->ray_y, result->ray_z, last_det_high_ ? " above horizon" : "");
     return true;
   }
 
@@ -1777,16 +1980,17 @@ private:
         double xb, yb;
         if (!call_detect_target(goal->min_confidence, xb, yb, mode)) continue;
 
-        double cand_x_odom, cand_y_odom;
-        if (!transform_arm_point_to_odom(xb, yb, cand_x_odom, cand_y_odom)) continue;
+        double cand_x_odom, cand_y_odom, cand_z_odom;
+        if (!detection_point_odom(xb, yb, cand_x_odom, cand_y_odom, cand_z_odom)) continue;
 
         // Aim the arm at the candidate, then re-detect to verify.
         auto pre_state = capture_arm_joint_state();
-        track_target_once(cand_x_odom, cand_y_odom);
+        track_target_once(cand_x_odom, cand_y_odom, cand_z_odom);
 
         double xb_verify, yb_verify;
         if (call_detect_target(goal->min_confidence, xb_verify, yb_verify, mode)) {
-          if (!transform_arm_point_to_odom(xb_verify, yb_verify, target_x_odom, target_y_odom)) {
+          double tz;
+          if (!detection_point_odom(xb_verify, yb_verify, target_x_odom, target_y_odom, tz)) {
             target_x_odom = cand_x_odom;
             target_y_odom = cand_y_odom;
          }
@@ -1955,6 +2159,9 @@ private:
             ctx.rays.clear();
             ctx.triangulated = false;
             ctx.planner_moves = 0;
+            ctx.cap_hits = 0;
+            ctx.z_localised = false;
+            ctx.z_from_seq = -1;
             ctx.target_x_odom = tx; ctx.target_y_odom = ty; ctx.target_z_odom = 0.0;
             update_target_from_detection(xb, yb, ctx);
             ctx.x_base_last = xb;   ctx.y_base_last = yb;
@@ -1977,49 +2184,135 @@ private:
         }
 
         case ScanState::PLAN_VIEW: {
-          // Next view from the objective J over the current target hypotheses, then re-detect
-          // there. If no candidate is feasible, fall back to the bounded straight-in approach.
+          // Move rule (protocol step 3): minimise the mean distance to the hypotheses subject to
+          // P5 stop distance >= r_clear and P5 path distance >= R', over a grid around the robot.
           ctx.planner_moves++;
           double rx, ry, ryaw;
-          if (!get_robot_pose_odom(rx, ry, ryaw) || !build_hypotheses(ctx)) {
-            RCLCPP_WARN(get_logger(), "[PLAN_VIEW] no pose or hypotheses; straight-in approach");
-            ctx.planner_moves = max_planner_moves_;
-            state = ScanState::EVALUATE_DISTANCE;
+          if (!get_robot_pose_odom(rx, ry, ryaw)) {
+            state = ScanState::LOCAL_RECOVERY;
             break;
           }
-          publish_hypotheses();
+          // A single ray with no usable range (above the horizon, or no cloud): fixed baseline.
+          const bool high = !ctx.triangulated && !ctx.rays.empty() &&
+                            ray_depression(ctx.rays.back()) < min_depression_;
+          if (high || !build_hypotheses(ctx)) {
+            RCLCPP_WARN(get_logger(), "[PLAN_VIEW] single ray gives no range (%s); %.1f m baseline step",
+                        high ? "above horizon" : "no hypotheses", baseline_);
+            state = ScanState::BASELINE_STEP;
+            break;
+          }
+          publish_hypotheses(ctx.planner_moves);
 
-          std::vector<std::array<double, 2>> views;
-          for (const auto &r : ctx.rays) views.push_back({r.c[0], r.c[1]});
-          nv::Candidate best;
-          const int feasible = nv::plan_next_view(hyps_, views, rx, ry, ctx.r0, planner_params_, best);
-          if (feasible == 0) {
-            RCLCPP_WARN(get_logger(), "[PLAN_VIEW] no feasible view; straight-in approach");
-            ctx.planner_moves = max_planner_moves_;
-            state = ScanState::EVALUATE_DISTANCE;
+          const nv::Move m = nv::plan_move(hyps_, rx, ry, move_params_, make_blocked_check());
+          if (!m.valid) {
+            RCLCPP_WARN(get_logger(), "[PLAN_VIEW] no unblocked stop (%d blocked)", m.n_blocked);
+            state = ScanState::LOCAL_RECOVERY;
             break;
           }
           RCLCPP_INFO(get_logger(),
-            "[PLAN_VIEW] move %d: robot (%.3f, %.3f) -> (%.3f, %.3f) yaw %.1f deg; J %.3f = sigma_r %.3f "
-            "+ travel %.2f m, r_fin %.2f m, mean range %.2f m, path P5 %.2f m; %d feasible, r0 %.2f m",
-            ctx.planner_moves, rx, ry, best.x, best.y, best.yaw * 180.0 / M_PI, best.J, best.sigma_r,
-            best.travel, best.r_fin, best.mean_range, best.path_p, feasible, ctx.r0);
-
-          // Before triangulation the single ray's ground point reads long; aim at the hypotheses.
-          if (!ctx.triangulated) {
-            double mx = 0.0, my = 0.0;
-            for (const auto &q : hyps_) { mx += q.x; my += q.y; }
-            ctx.target_x_odom = mx / static_cast<double>(hyps_.size());
-            ctx.target_y_odom = my / static_cast<double>(hyps_.size());
-          }
+            "[PLAN_VIEW] move %d (%s): robot (%.3f, %.3f) -> (%.3f, %.3f) yaw %.1f deg; mean dist %.2f m, "
+            "P5 dist %.2f m, P5 path %.2f m, travel %.2f m; %d feasible, %d blocked; r0 %.2f m",
+            ctx.planner_moves, m.feasible ? "feasible" : "least-violating", rx, ry, m.x, m.y,
+            m.yaw * 180.0 / M_PI, m.mean_range, m.r_fin, m.path_p, m.travel, m.n_feasible,
+            m.n_blocked, ctx.r0);
+          publish_stop(m.x, m.y, m.yaw);
 
           move_arm_to_stow_pose();
-          if (!nav2_goto(best.x, best.y, best.yaw)) {
+          if (!nav2_goto(m.x, m.y, m.yaw)) {
             RCLCPP_WARN(get_logger(), "[PLAN_VIEW] Nav2 goal failed");
             state = ScanState::LOCAL_RECOVERY;
             break;
           }
           rclcpp::sleep_for(1s);   // let the estimator settle before re-aiming
+
+          // Before triangulation, re-aim at the hypothesis median rather than the single ray's
+          // ground point. A failed Nav2 goal above leaves the single-ray point for recovery.
+          if (!ctx.triangulated) {
+            std::vector<double> xs, ys;
+            for (const auto &q : hyps_) { xs.push_back(q.x); ys.push_back(q.y); }
+            ctx.target_x_odom = nv::percentile(xs, 50.0);
+            ctx.target_y_odom = nv::percentile(ys, 50.0);
+          }
+
+          state = refine_target(goal->min_confidence, ctx, result)
+                    ? ScanState::EVALUATE_DISTANCE : ScanState::LOCAL_RECOVERY;
+          break;
+        }
+
+        case ScanState::APPROACH_LINE: {
+          // Localised (sigma_r <= sigma_need, protocol step 8): the move rule restricted to the
+          // line toward the estimate, from D0 = r_clear + 1.645 sigma_r outward.
+          ctx.planner_moves++;
+          double rx, ry, ryaw;
+          if (!get_robot_pose_odom(rx, ry, ryaw) || !build_hypotheses(ctx)) {
+            state = ScanState::LOCAL_RECOVERY;
+            break;
+          }
+          publish_hypotheses(ctx.planner_moves);
+          const double sigma_r = range_sigma_from(ctx, rx, ry);
+          const nv::Move m = nv::plan_approach_line(hyps_, rx, ry, ctx.target_x_odom, ctx.target_y_odom,
+                                                    sigma_r, move_params_, make_blocked_check());
+          if (!m.valid) {
+            RCLCPP_WARN(get_logger(), "[APPROACH_LINE] no stop on the line (%d blocked); full move rule",
+                        m.n_blocked);
+            ctx.planner_moves--;   // PLAN_VIEW counts this move
+            state = ScanState::PLAN_VIEW;
+            break;
+          }
+          RCLCPP_INFO(get_logger(),
+            "[APPROACH_LINE] move %d: sigma_r %.3f m, D0 %.3f m, stop %.3f m from estimate at "
+            "(%.3f, %.3f); P5 dist %.2f m, P5 path %.2f m, travel %.2f m",
+            ctx.planner_moves, sigma_r, move_params_.r_clear + move_params_.z_quantile * sigma_r,
+            std::hypot(ctx.target_x_odom - m.x, ctx.target_y_odom - m.y), m.x, m.y, m.r_fin, m.path_p,
+            m.travel);
+          publish_stop(m.x, m.y, m.yaw);
+
+          move_arm_to_stow_pose();
+          if (!nav2_goto(m.x, m.y, m.yaw)) {
+            RCLCPP_WARN(get_logger(), "[APPROACH_LINE] Nav2 goal failed");
+            state = ScanState::LOCAL_RECOVERY;
+            break;
+          }
+          rclcpp::sleep_for(1s);
+
+          state = refine_target(goal->min_confidence, ctx, result)
+                    ? ScanState::EVALUATE_DISTANCE : ScanState::LOCAL_RECOVERY;
+          break;
+        }
+
+        case ScanState::BASELINE_STEP: {
+          // Step baseline_ sideways, perpendicular to the latest bearing, to the first unblocked
+          // side, facing along the bearing; then re-detect and triangulate.
+          double rx, ry, ryaw;
+          if (ctx.rays.empty() || !get_robot_pose_odom(rx, ry, ryaw)) {
+            state = ScanState::LOCAL_RECOVERY;
+            break;
+          }
+          const Ray &r = ctx.rays.back();
+          const double bearing = std::atan2(r.u[1], r.u[0]);
+          const double nx = -std::sin(bearing), ny = std::cos(bearing);
+          auto blocked = make_blocked_check();
+          double gx = rx + baseline_ * nx, gy = ry + baseline_ * ny;
+          if (blocked(gx, gy)) {
+            gx = rx - baseline_ * nx;
+            gy = ry - baseline_ * ny;
+            if (blocked(gx, gy)) {
+              RCLCPP_WARN(get_logger(), "[BASELINE_STEP] both sides blocked");
+              state = ScanState::LOCAL_RECOVERY;
+              break;
+            }
+          }
+          RCLCPP_INFO(get_logger(), "[BASELINE_STEP] (%.3f, %.3f) -> (%.3f, %.3f), bearing %.1f deg",
+                      rx, ry, gx, gy, bearing * 180.0 / M_PI);
+          publish_stop(gx, gy, bearing);
+
+          move_arm_to_stow_pose();
+          if (!nav2_goto(gx, gy, bearing)) {
+            RCLCPP_WARN(get_logger(), "[BASELINE_STEP] Nav2 goal failed");
+            state = ScanState::LOCAL_RECOVERY;
+            break;
+          }
+          rclcpp::sleep_for(1s);
 
           state = refine_target(goal->min_confidence, ctx, result)
                     ? ScanState::EVALUATE_DISTANCE : ScanState::LOCAL_RECOVERY;
@@ -2041,43 +2334,28 @@ private:
           const double sigma_r = ctx.triangulated ? range_sigma_from(ctx, rx, ry) : -1.0;
 
           RCLCPP_INFO(get_logger(),
-            "[EVALUATE_DISTANCE] dist=%.3f z=%.3f rays=%zu sigma_r=%.3f planner moves=%d "
-            "(nav2_switch=%.2f final=%.2f)",
+            "[EVALUATE_DISTANCE] dist=%.3f z=%.3f rays=%zu sigma_r=%.3f moves=%d "
+            "(hand-off %.2f, sigma_need %.3f, final %.2f)",
             ctx.current_distance_to_target, ctx.target_z_odom, ctx.rays.size(), sigma_r,
-            ctx.planner_moves, nav2_switch_distance_, desired_final_distance_);
+            ctx.planner_moves, handoff_range_, sigma_need_, desired_final_distance_);
 
-          // Far and not yet well localized: plan another view. Far and localized (or out of
-          // planner moves): straight-in Nav2 approach.
-          if (ctx.current_distance_to_target > nav2_switch_distance_ + nav2_approach_margin_) {
-            const bool localized = ctx.triangulated && sigma_r <= final_sigma_r_;
-            state = (!localized && ctx.planner_moves < max_planner_moves_)
-                      ? ScanState::PLAN_VIEW : ScanState::NAV2_APPROACH;
-          } else if (ctx.current_distance_to_target > desired_final_distance_) {
-            state = ScanState::VELOCITY_APPROACH;
-          } else {
+          // Protocol step 7. Inside the goal band: close-range stage. Localised: approach line.
+          // Otherwise: full move rule. The move cap is a fault safeguard: local recovery the first
+          // time, abort the second.
+          if (ctx.current_distance_to_target <= desired_final_distance_) {
             state = ScanState::FINAL_INSPECTION;
+          } else if (ctx.current_distance_to_target <= handoff_range_) {
+            state = ScanState::VELOCITY_APPROACH;
+          } else if (ctx.planner_moves >= max_planner_moves_) {
+            RCLCPP_WARN(get_logger(), "[EVALUATE_DISTANCE] %d moves without reaching %.2f m",
+                        ctx.planner_moves, handoff_range_);
+            ctx.planner_moves = 0;
+            state = (++ctx.cap_hits > 1) ? ScanState::ABORTED : ScanState::LOCAL_RECOVERY;
+          } else if (ctx.triangulated && sigma_r <= sigma_need_) {
+            state = ScanState::APPROACH_LINE;
+          } else {
+            state = ScanState::PLAN_VIEW;
           }
-          break;
-        }
-
-        case ScanState::NAV2_APPROACH: {
-          move_arm_to_stow_pose();
-
-          // Triangulated: stop nav2_goal_clear_ plus two range sigmas short of the estimate.
-          // Single ray (planner fallback): previous standoff, capped by max_trusted_travel_.
-          double rx, ry, ryaw;
-          double goal_dist = nav2_switch_distance_;
-          if (ctx.triangulated && get_robot_pose_odom(rx, ry, ryaw)) {
-            goal_dist = nav2_goal_clear_ + 2.0 * range_sigma_from(ctx, rx, ry);
-          }
-          if (!step_nav2_towards_target(ctx.target_x_odom, ctx.target_y_odom, goal_dist, 0.0)) {
-            RCLCPP_WARN(get_logger(), "[NAV2_APPROACH] Nav2 step failed");
-            state = ScanState::LOCAL_RECOVERY;
-            break;
-          }
-
-          state = refine_target(goal->min_confidence, ctx, result)
-                    ? ScanState::EVALUATE_DISTANCE : ScanState::LOCAL_RECOVERY;
           break;
         }
 
@@ -2234,30 +2512,41 @@ private:
   // Triangulation
   const size_t max_rays_           = 8;      // keep the most recent rays
   const double min_parallax_rad_   = 3.0 * M_PI / 180.0;  // below this, use the single ray
-  const double ray_gap_tol_        = 0.15;   // m, max miss distance of a ray from the solution
-  const double min_target_z_       = -0.20;  // m, plausible target height band (odom z)
+  const double ray_gap_tol_        = 0.15;   // m, max horizontal miss distance of a ray from the solution
+  const double min_target_z_       = -0.20;  // m, plausible target height band (odom z), warning only
   const double max_target_z_       = 0.80;
   const double track_height_step_  = 0.05;
   const double track_height_floor_ = 0.30;
 
-  // Next-view planner (approach protocol, Nov 28). Error model from the Nov 25 field runs.
-  const double sigma_bearing_     = 1.2 * M_PI / 180.0;    // rad per detection
+  // Approach protocol v2 (chance-constrained moves). Hard limit 0.50 m: the 0.75 m stop
+  // constraint and the 0.55 m path constraint include the margins to it.
+  const double sigma_bearing_     = 1.2 * M_PI / 180.0;    // rad per view, view-1 sideways spread
+  const double sigma_bearing_cov_ = 1.2 * M_PI / 180.0;    // rad per view, covariance (1.75 alternative)
   const double eps_mean_          = 1.36 * M_PI / 180.0;   // elevation error prior (ray reads shallow)
   const double eps_sd_            = 1.22 * M_PI / 180.0;
   const double size_min_          = 0.055;   // m, box size window (60x204 and 115x306 mm pipes)
   const double size_max_          = 0.35;
+  const double z_cap_             = 0.4;     // m, height cap when the size window is dropped
   const int    n_hypotheses_      = 200;
   const int    min_accepted_      = 50;      // below this the size window is dropped
-  const double nav2_goal_clear_   = 0.75;    // m, Nav2 goal distance (hard limit 0.55 m)
-  const double final_sigma_r_     = 0.10;    // m, localized enough for the straight-in approach
-  const int    max_planner_moves_ = 3;
-  // lambda1, lambda2, lambda3, r_clear, path_clear, pct, grid radius, grid step, sigma_bearing,
-  // detections per stop, sigma cap
-  const nv::PlannerParams planner_params_{0.1, 3e-3, 3.0, 0.75, 0.65, 5.0, 4.0, 0.1,
-                                          1.2 * M_PI / 180.0, 2.0, 10.0};
+  const double handoff_range_     = 0.95;    // m, r_max: outer edge of the goal band
+  const double sigma_need_        = (0.95 - 0.75) / 1.645;   // m, ~0.12: straight-in lands in the band
+  const int    max_planner_moves_ = 4;       // safeguard cap, not part of the rule
+  const double baseline_          = 1.0;     // m, sideways step when the single ray gives no range
+  const double min_depression_    = 0.5 * M_PI / 180.0;   // rays shallower than this have no ground range
+  const double high_aim_range_    = 2.5;     // m, aim point along a ray above the horizon
+  // r_clear, R, percentile, grid radius, grid step, travel cap, detection range, z_0.95, line step
+  const nv::MoveParams move_params_{0.75, 0.55, 5.0, 4.0, 0.1, 3.0, 3.3, 1.645, 0.02};
   std::vector<nv::Hyp> hyps_;
   std::mt19937 rng_{std::random_device{}()};
   double last_det_size_rad_ = 0.0;           // angular box size of the latest detection
+  double last_det_ray_[3] = {0.0, 0.0, 0.0}; // unit pixel ray of the latest detection (base_footprint)
+  bool   last_det_has_ray_ = false;
+  bool   last_det_high_ = false;             // latest ray at or above min_depression_ from horizontal
+
+  int costmap_block_cost_;
+  std::mutex costmap_mutex_;
+  nav_msgs::msg::OccupancyGrid::ConstSharedPtr costmap_;
 
   // Scan coverage. FOVs from the YOLO node's focal lengths: full frame 1626.56 px at 2048x1536;
   // zoom crop 1626.56 * 4656 / 2048 px (assumes the driver delivers the 4656-px capture width).
@@ -2268,6 +2557,7 @@ private:
   const double zoom_range_      = 2.0;   // m, full frame inside, center crop beyond
   const double scan_far_range_  = 4.5;   // m, farthest ground range the sweep must cover
   const int    min_zoom_levels_ = 2;
+  const bool   use_zoom_        = false; // center crop too blurry (Dec 1); full frame everywhere
   const double wrist_min_ = -1.74, wrist_max_ = 2.14;   // vx300s wrist_angle limits (rad)
  
 
@@ -2293,7 +2583,9 @@ private:
 
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Publisher<go2_interfaces::msg::WebRtcReq>::SharedPtr webrtc_pub_;
-  rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr hyp_pub_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr hyp_pub_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr stop_pub_;
+  rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr costmap_sub_;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_pub_;
   rclcpp::Publisher<interbotix_xs_msgs::msg::JointSingleCommand>::SharedPtr joint_single_pub_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_state_sub_;

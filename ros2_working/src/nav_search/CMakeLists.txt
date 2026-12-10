@@ -90,11 +90,23 @@ ament_target_dependencies(
   tf2_geometry_msgs
 )
 
+add_executable(sar_scan src/sar_scan.cpp)
+ament_target_dependencies(sar_scan
+  rclcpp
+  std_msgs
+  geometry_msgs
+  moveit_msgs
+  moveit_core
+  moveit_ros_planning_interface
+  tf2
+)
+
 install(TARGETS
   arm_search
   track_target
   gps_gate_node
   construct_target
+  sar_scan
   DESTINATION lib/${PROJECT_NAME})
 
 install(
